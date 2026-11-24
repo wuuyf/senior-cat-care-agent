@@ -123,8 +123,10 @@ def main():
             answer, calls = agent.run_turn(chat, msg, confirm=False, verbose=False)
             err = ""
         except agent.DailyQuotaError as e:
-            print(f"\n⏸  {e}。已完成 {len(rows)}/{len(CASES)} 題，結果存在 {out}")
-            print(f"   明天再執行一次 python eval.py {model} 就會從第 {k} 題接著跑。")
+            ok = {i for i, r in rows.items() if not r["error"]}
+            todo = [i for i in range(1, len(CASES) + 1) if i not in ok]
+            print(f"\n⏸  {e}。已完成 {len(ok)}/{len(CASES)} 題，結果存在 {out}")
+            print(f"   額度重置後再執行一次 python eval.py，會接著跑第 {', '.join(map(str, todo))} 題。")
             return
         except Exception as e:                              # noqa: BLE001
             answer, calls, err = "", [], str(e)[:200]

@@ -33,10 +33,10 @@ SYSTEM = f"""你是一位協助照顧高齡貓咪的紀錄助理，主人家裡�
 
 
 def make_client(key):
-    """60-second timeout and no hidden retries inside the SDK, so a busy server never hangs silently;
+    """120-second timeout and no hidden retries inside the SDK, so a busy server never hangs silently;
     retries are handled (and printed) by send() below."""
     return genai.Client(api_key=key, http_options=types.HttpOptions(
-        timeout=60_000, retry_options=types.HttpRetryOptions(attempts=1)))
+        timeout=120_000, retry_options=types.HttpRetryOptions(attempts=1)))
 
 
 def make_chat(client):
@@ -73,7 +73,7 @@ def send(chat, message, retries=4):
                 raise RuntimeError(f"這個模型在免費版的額度是 0，無法使用，請在 .env 換一個模型（{MODEL}）") from e
             if "PerDay" in msg:
                 raise DailyQuotaError("今天的免費額度（每日請求數）已用完，明天再繼續") from e
-            temporary = any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE"))
+            temporary = any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE", "timed out", "Timeout"))
             if temporary and k < retries - 1:
                 wait = 20 * (k + 1)
                 print(f"  （API 忙碌或超過速率限制，{wait} 秒後重試）\n    {msg[:160]}")
