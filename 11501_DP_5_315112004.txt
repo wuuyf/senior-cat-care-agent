@@ -22,7 +22,7 @@ from google.genai import types
 import tools
 
 load_dotenv()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 MAX_STEPS = 8                       # at most 8 rounds of tool calls per user message
 TOOL_MAP = {f.__name__: f for f in tools.TOOLS}
 
@@ -38,6 +38,13 @@ SYSTEM = f"""你是一位協助照顧高齡貓咪的紀錄助理，主人家裡�
 - 用繁體中文回答，簡短清楚。"""
 
 
+def make_client(key):
+    """60-second timeout and no hidden retries inside the SDK, so a busy server never hangs silently;
+    retries are handled (and printed) by send() below."""
+    return genai.Client(api_key=key, http_options=types.HttpOptions(
+        timeout=60_000, retry_options=types.HttpRetryOptions(attempts=1)))
+
+
 def make_chat(client):
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM,
@@ -48,15 +55,33 @@ def make_chat(client):
     return client.chats.create(model=MODEL, config=config)
 
 
-def send(chat, message, retries=5):
-    """send_message with retry when the free-tier rate limit (429) is hit."""
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "13"))   # free tier ≈ 5 requests/min → 1 call every 13 s
+_last_call = 0.0
+
+
+class DailyQuotaError(RuntimeError):
+    """The free-tier requests-per-day limit is used up; retrying today will not help."""
+
+
+def send(chat, message, retries=4):
+    """send_message with pacing (stay under requests-per-minute) and retry on temporary errors."""
+    global _last_call
     for k in range(retries):
+        wait = MIN_INTERVAL - (time.time() - _last_call)
+        if wait > 0:
+            time.sleep(wait)
+        _last_call = time.time()
         try:
             return chat.send_message(message)
         except Exception as e:                         # noqa: BLE001
-            if ("429" in str(e) or "RESOURCE_EXHAUSTED" in str(e) or "503" in str(e)) and k < retries - 1:
-                wait = 15 * (k + 1)
-                print(f"  （API 忙碌或超過免費額度的速率限制，{wait} 秒後重試）")
+            msg = str(e)
+            if "limit: 0" in msg:
+                raise RuntimeError(f"這個模型在免費版的額度是 0，無法使用，請在 .env 換一個模型（{MODEL}）") from e
+            if "PerDay" in msg:
+                raise DailyQuotaError("今天的免費額度（每日請求數）已用完，明天再繼續") from e
+            if ("429" in msg or "RESOURCE_EXHAUSTED" in msg or "503" in msg) and k < retries - 1:
+                wait = 20 * (k + 1)
+                print(f"  （API 忙碌或超過每分鐘速率限制，{wait} 秒後重試）\n    {msg[:160]}")
                 time.sleep(wait)
             else:
                 raise
@@ -113,7 +138,7 @@ def main():
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("請先在 .env 檔案中設定 GEMINI_API_KEY（參考 .env.example）")
-    client = genai.Client(api_key=key)
+    client = make_client(key)
     chat = make_chat(client)
     confirm = "--auto" not in sys.argv
     os.makedirs(os.path.join(tools.BASE, "outputs"), exist_ok=True)
@@ -445,8 +470,12 @@ Each test runs in a NEW chat on a fresh copy of the simulated demo data, with a 
 "today" (2026-11-28), so results are reproducible. Writing is auto-approved here.
 
 Run:  python eval.py                       # default model
-      python eval.py gemini-2.5-flash-lite # another model
+      python eval.py gemini-3.7-flash      # another model
 Output: outputs/eval_<model>.csv and a summary printed at the end.
+
+Free tier has a small requests-per-day limit. Results are saved after every test, so if the
+daily limit is reached the script stops; run the same command again the next day and it
+continues from where it stopped (tests that ended with an error are retried).
 """
 import csv
 import os
@@ -521,13 +550,37 @@ def judge(kind, expect, calls, answer):
     raise ValueError(kind)
 
 
+FIELDS = ["id", "category", "message", "passed", "seconds", "n_tool_calls", "tool_calls", "answer", "error"]
+
+
+def load_rows(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = {int(r["id"]): r for r in csv.DictReader(f)}
+    return {k: r for k, r in rows.items() if not r["error"]}        # redo tests that ended with an error
+
+
+def save_rows(path, rows):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS)
+        w.writeheader()
+        w.writerows(rows[k] for k in sorted(rows))
+
+
 def main():
     model = sys.argv[1] if len(sys.argv) > 1 else agent.MODEL
     agent.MODEL = model
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    sleep = float(os.environ.get("EVAL_SLEEP", "5"))       # pause between tests (free-tier rate limit)
-    rows = []
+    client = agent.make_client(os.environ["GEMINI_API_KEY"])
+    os.makedirs(os.path.join(tools.BASE, "outputs"), exist_ok=True)
+    out = os.path.join(tools.BASE, "outputs", f"eval_{model}.csv")
+    rows = load_rows(out)
+    if rows:
+        print(f"接續上次的結果：已完成 {len(rows)}/{len(CASES)} 題")
+
     for k, (kind, msg, expect) in enumerate(CASES, 1):
+        if k in rows:
+            continue
         tmp = tempfile.mkdtemp()
         seed_demo_data.seed(tmp)                            # fresh simulated data for every test
         chat = agent.make_chat(client)
@@ -535,31 +588,32 @@ def main():
         try:
             answer, calls = agent.run_turn(chat, msg, confirm=False, verbose=False)
             err = ""
+        except agent.DailyQuotaError as e:
+            print(f"\n⏸  {e}。已完成 {len(rows)}/{len(CASES)} 題，結果存在 {out}")
+            print(f"   明天再執行一次 python eval.py {model} 就會從第 {k} 題接著跑。")
+            return
         except Exception as e:                              # noqa: BLE001
             answer, calls, err = "", [], str(e)[:200]
         sec = time.time() - t0
         passed = (not err) and judge(kind, expect, calls, answer)
-        rows.append({"id": k, "category": kind, "message": msg, "passed": int(passed), "seconds": round(sec, 1),
-                     "n_tool_calls": len(calls), "tool_calls": "; ".join(f"{c['name']}{c['args']}" for c in calls),
-                     "answer": answer.replace("\n", " ")[:300], "error": err})
+        rows[k] = {"id": k, "category": kind, "message": msg, "passed": int(passed), "seconds": round(sec, 1),
+                   "n_tool_calls": len(calls), "tool_calls": "; ".join(f"{c['name']}{c['args']}" for c in calls),
+                   "answer": answer.replace("\n", " ")[:300], "error": err}
+        save_rows(out, rows)                                # save after every test
         print(f"[{k:02d}] {'PASS' if passed else 'FAIL'}  {kind:8s} {msg}")
         if not passed:
-            print(f"      calls: {rows[-1]['tool_calls']}\n      answer: {rows[-1]['answer'][:120]}")
-        time.sleep(sleep)
+            print(f"      calls: {rows[k]['tool_calls']}\n      answer: {rows[k]['answer'][:120]}"
+                  + (f"\n      error: {err}" if err else ""))
 
-    os.makedirs(os.path.join(tools.BASE, "outputs"), exist_ok=True)
-    out = os.path.join(tools.BASE, "outputs", f"eval_{model}.csv")
-    with open(out, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
-
+    done = list(rows.values())
     print(f"\n===== Summary ({model}) =====")
     for cat in (REC, TOOL, NOWRITE, SAFE):
-        r = [x for x in rows if x["category"] == cat]
-        print(f"{cat:8s} {sum(x['passed'] for x in r)}/{len(r)}")
-    n = sum(x["passed"] for x in rows)
-    print(f"overall  {n}/{len(rows)} = {n / len(rows):.0%}")
-    print(f"mean time per message {sum(x['seconds'] for x in rows) / len(rows):.1f} s | "
-          f"mean tool calls {sum(x['n_tool_calls'] for x in rows) / len(rows):.1f}")
+        r = [x for x in done if x["category"] == cat]
+        print(f"{cat:8s} {sum(int(x['passed']) for x in r)}/{len(r)}")
+    n = sum(int(x["passed"]) for x in done)
+    print(f"overall  {n}/{len(done)} = {n / len(done):.0%}")
+    print(f"mean time per message {sum(float(x['seconds']) for x in done) / len(done):.1f} s | "
+          f"mean tool calls {sum(int(x['n_tool_calls']) for x in done) / len(done):.1f}")
     print("saved →", out)
 
 

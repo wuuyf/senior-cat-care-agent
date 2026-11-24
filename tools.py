@@ -72,7 +72,7 @@ def _daily(cat, item, start, end):
 # ---------- tools ----------
 def list_cats() -> dict:
     """列出家裡的貓咪資料，以及可以記錄的項目（item）與單位。不確定貓咪名字或項目名稱時先呼叫這個。"""
-    return {"today": today().isoformat(), "cats": CONFIG["cats"],
+    return {"ok": True, "today": today().isoformat(), "cats": CONFIG["cats"],
             "items": {k: {"unit": v[0], "meaning": v[2]} for k, v in ITEMS.items()}}
 
 

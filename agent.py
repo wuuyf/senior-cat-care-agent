@@ -16,7 +16,7 @@ from google.genai import types
 import tools
 
 load_dotenv()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 MAX_STEPS = 8                       # at most 8 rounds of tool calls per user message
 TOOL_MAP = {f.__name__: f for f in tools.TOOLS}
 
@@ -32,6 +32,13 @@ SYSTEM = f"""你是一位協助照顧高齡貓咪的紀錄助理，主人家裡�
 - 用繁體中文回答，簡短清楚。"""
 
 
+def make_client(key):
+    """60-second timeout and no hidden retries inside the SDK, so a busy server never hangs silently;
+    retries are handled (and printed) by send() below."""
+    return genai.Client(api_key=key, http_options=types.HttpOptions(
+        timeout=60_000, retry_options=types.HttpRetryOptions(attempts=1)))
+
+
 def make_chat(client):
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM,
@@ -42,15 +49,34 @@ def make_chat(client):
     return client.chats.create(model=MODEL, config=config)
 
 
-def send(chat, message, retries=5):
-    """send_message with retry when the free-tier rate limit (429) is hit."""
+MIN_INTERVAL = float(os.environ.get("MIN_INTERVAL", "13"))   # free tier ≈ 5 requests/min → 1 call every 13 s
+_last_call = 0.0
+
+
+class DailyQuotaError(RuntimeError):
+    """The free-tier requests-per-day limit is used up; retrying today will not help."""
+
+
+def send(chat, message, retries=4):
+    """send_message with pacing (stay under requests-per-minute) and retry on temporary errors."""
+    global _last_call
     for k in range(retries):
+        wait = MIN_INTERVAL - (time.time() - _last_call)
+        if wait > 0:
+            time.sleep(wait)
+        _last_call = time.time()
         try:
             return chat.send_message(message)
         except Exception as e:                         # noqa: BLE001
-            if ("429" in str(e) or "RESOURCE_EXHAUSTED" in str(e) or "503" in str(e)) and k < retries - 1:
-                wait = 15 * (k + 1)
-                print(f"  （API 忙碌或超過免費額度的速率限制，{wait} 秒後重試）")
+            msg = str(e)
+            if "limit: 0" in msg:
+                raise RuntimeError(f"這個模型在免費版的額度是 0，無法使用，請在 .env 換一個模型（{MODEL}）") from e
+            if "PerDay" in msg:
+                raise DailyQuotaError("今天的免費額度（每日請求數）已用完，明天再繼續") from e
+            temporary = any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE"))
+            if temporary and k < retries - 1:
+                wait = 20 * (k + 1)
+                print(f"  （API 忙碌或超過速率限制，{wait} 秒後重試）\n    {msg[:160]}")
                 time.sleep(wait)
             else:
                 raise
@@ -107,7 +133,7 @@ def main():
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         sys.exit("請先在 .env 檔案中設定 GEMINI_API_KEY（參考 .env.example）")
-    client = genai.Client(api_key=key)
+    client = make_client(key)
     chat = make_chat(client)
     confirm = "--auto" not in sys.argv
     os.makedirs(os.path.join(tools.BASE, "outputs"), exist_ok=True)
@@ -124,7 +150,12 @@ def main():
         if not text:
             continue
         t0 = time.time()
-        answer, _ = run_turn(chat, text, confirm=confirm, trace=trace)
+        try:
+            answer, _ = run_turn(chat, text, confirm=confirm, trace=trace)
+        except Exception as e:                         # noqa: BLE001  keep the chat alive on API errors
+            print(f"⚠️  這次沒有成功（{type(e).__name__}: {str(e)[:120]}）。可以再問一次，或在 .env 換模型。")
+            chat = make_chat(client)                   # start a clean chat so a half-finished turn is not left behind
+            continue
         print(f"助理：{answer}\n  （{time.time() - t0:.1f} 秒）")
 
 
