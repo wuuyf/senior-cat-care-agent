@@ -1,0 +1,15 @@
+# 金鑰：絕對不能上傳
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 執行時產生的資料與輸出
+data/*.csv
+outputs/*
+!outputs/.gitkeep
+
+# macOS
+.DS_Store

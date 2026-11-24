@@ -1,0 +1,14 @@
+{
+  "cats": [
+    {"name": "咪咪", "age": 17, "notes": "請改成你家貓咪的名字與備註"},
+    {"name": "小橘", "age": 17, "notes": "請改成你家貓咪的名字與備註"}
+  ],
+  "alert_rules": {
+    "_comment": "示範用門檻，不是醫療建議；請依照獸醫的建議調整數值",
+    "weight_drop_percent_30d": 5,
+    "vomit_count_7d": 3,
+    "food_below_percent_of_usual": 60,
+    "water_above_percent_of_usual": 150,
+    "days_without_food_record": 2
+  }
+}
