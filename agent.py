@@ -16,7 +16,7 @@ from google.genai import types
 import tools
 
 load_dotenv()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 MAX_STEPS = 8                       # at most 8 rounds of tool calls per user message
 TOOL_MAP = {f.__name__: f for f in tools.TOOLS}
 

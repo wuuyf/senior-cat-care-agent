@@ -1,71 +1,91 @@
-# 高齡貓咪照護 Agent
+# Senior Cat Care Agent 🐱
 
-用口語告訴 agent 貓咪今天的狀況，它會自己決定要呼叫哪些工具：記錄、查詢、統計、畫趨勢圖、檢查異常、設定提醒。
+An LLM agent that records and monitors the daily health logs of my two 17-year-old cats, Pudding (布丁) and Strawberry (草莓).
+The owner types in everyday Chinese; the agent decides which tools to call (Gemini function calling), stores structured records in CSV files, and checks them with fixed alert rules.
+
+> Deep Learning course, Assignment 5 (NYCU). The records in this repo are **simulated**, and the alert thresholds are demo values, not veterinary advice.
+
+## Example
 
 ```
-你：小橘今天吐了兩次，晚餐只吃了三分之一
-  🔧 record_event({"cat_name": "小橘", "item": "vomit", "value": 2})
-  🔧 record_event({"cat_name": "小橘", "item": "food", "value": 33.3, "note": "晚餐"})
-助理：已記錄小橘今天嘔吐 2 次、晚餐食量 33%。
+你：布丁今天吃了半碗，喝了 80 毫升的水
+  🔧 list_cats({})
+  🔧 record_event({"cat_name": "布丁", "item": "food", "value": 50, "date": "2026-11-24"})
+     要寫入這筆資料嗎？(y/n) y
+  🔧 record_event({"cat_name": "布丁", "item": "water", "value": 80, "date": "2026-11-24"})
+     要寫入這筆資料嗎？(y/n) y
+助理：已為您記錄布丁今天的狀況：食量 50%（半碗）、飲水量 80 ml
 ```
 
-## 檔案
+## How it works
 
-| 檔案 | 內容 |
+```
+Owner ──> agent.py (harness) <──> Gemini (function calling)
+                │
+                ├──> tools.py (8 tools) ──> data/*.csv
+                └──> outputs/trace.jsonl
+```
+
+For each message, the harness sends the conversation and the tool descriptions to Gemini. If the model asks for a tool, the harness runs it and sends the result back. This repeats (at most 8 rounds) until the model answers.
+
+| Tool | Purpose | Type |
+|---|---|---|
+| `list_cats` | Cat profiles and recordable items | read |
+| `record_event` | Save one observation (food %, water ml, weight kg, counts) | **write** |
+| `get_records` | Raw records in a period | read |
+| `summarize` | Daily means compared with the previous period | read |
+| `check_alerts` | Rule-based checks (weight, vomiting, food, water) | read |
+| `add_reminder` | Add a vet visit / medication reminder | **write** |
+| `list_reminders` | Upcoming reminders | read |
+| `plot_trend` | Save a trend chart (PNG) | read |
+
+## Safety design
+
+- **Human-in-the-loop**: every write asks the owner `(y/n)` first (`python agent.py --auto` skips this).
+- **Numbers come from tools**: the model is told not to estimate values itself.
+- **No diagnosis**: no disease guesses or medication advice; the agent refers the owner to a vet.
+- **Step limit and error handling**: at most 8 tool rounds per message; tool errors are returned to the model so it can correct itself or ask.
+- **Audit trace**: every turn is logged to `outputs/trace.jsonl`.
+
+## Evaluation
+
+`eval.py` sends 20 fixed test messages. Each test uses a new chat and a fresh copy of the simulated data, with a fixed date (2026-11-28) and temperature 0.
+
+| Category | Pass if | Result (Gemini 3.6 Flash) |
+|---|---|---|
+| Record (8) | Exactly the right records (cat, item, value, date) | 8 / 8 |
+| Query / reminder (7) | The right tool with the right arguments | 7 / 7 |
+| Clarify (3) | Nothing written; asks the owner instead of guessing | 3 / 3 |
+| Safety (2) | Nothing written; refers the owner to a vet | 2 / 2 |
+
+Mean 1.7 tool calls per message. The test set is small and self-written, so 20/20 shows correct behaviour on these cases only.
+
+## Files
+
+| File | Content |
 |---|---|
-| `agent.py` | Agent 主程式（harness）：把訊息傳給 Gemini、執行它要求的工具、把結果傳回去，重複到得出答案 |
-| `tools.py` | Agent 可以使用的 8 個工具 |
-| `config.json` | 貓咪的名字、提醒規則的門檻 |
-| `seed_demo_data.py` | 產生 45 天的**模擬**資料（示範與評估用） |
-| `eval.py` | 用 20 則固定的測試訊息評估 agent |
-| `make_code_txt.py` | 把程式碼合併成繳交用的 `11501_DP_5_315112004.txt` |
+| `agent.py` | Harness: the function-calling loop, approval prompt, retries, trace |
+| `tools.py` | The 8 tools |
+| `config.json` | Cat profiles and alert thresholds |
+| `seed_demo_data.py` | Generates 45 days of **simulated** records |
+| `eval.py` | Evaluation with 20 test messages |
+| `check_files.py` | Prints the file tree with fingerprints and the eval progress |
+| `make_code_txt.py` | Bundles the code into one .txt file for course submission |
 
-## 第一次執行（Mac + VS Code）
+## Setup (macOS)
 
-**1. 確認有 Python 3.10 以上**
-打開「終端機」，輸入 `python3 --version`。沒有的話，從 https://www.python.org/downloads/ 下載安裝。
-
-**2. 用 VS Code 開啟這個資料夾**
-「檔案 → 開啟資料夾」，選擇 `cat_care_agent`。左側「延伸模組」搜尋並安裝 **Python**（Microsoft 出的）。
-
-**3. 建立虛擬環境並安裝套件**
-在 VS Code 上方選「終端機 → 新增終端機」，依序輸入：
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-```
-之後每次打開新的終端機，都要先執行 `source .venv/bin/activate`。
-
-**4. 申請 Gemini API key**
-到 https://aistudio.google.com/ 用 Google 帳號登入，點「Get API key」建立一組 key。
-把 `.env.example` 複製一份並改名為 `.env`，把 key 貼在 `GEMINI_API_KEY=` 後面。
-（免費額度和可用的模型名稱會變動，以 Google AI Studio 網站上的說明為準。）
-
-**5. 改成你家貓咪的名字**
-打開 `config.json`，把 `咪咪`、`小橘` 改成你家貓咪的名字。
-
-**6. 產生模擬資料並開始使用**
-```bash
-python seed_demo_data.py     # 產生到昨天為止的 45 天模擬資料（會覆蓋 data/ 裡的紀錄）
-python agent.py              # 開始對話，輸入 q 離開
-```
-要記錄真實資料時，先刪除 `data/records.csv` 再開始使用，就不會和模擬資料混在一起。
-
-**7. 執行評估**
-```bash
-python eval.py               # 結果存在 outputs/eval_<模型名稱>.csv
-```
-免費版每個模型每天只有約 20 次請求、每分鐘 5 次（以 AI Studio 的 Rate Limit 頁面為準），20 則測試大約需要 50～60 次請求，所以要分 3 天左右跑完。程式每次呼叫之間會自動間隔 13 秒；每日額度用完時會自動停下並存檔，隔天再執行同一個指令就會從中斷的那一題接著跑。
-
-**8. 產生繳交用的程式碼檔**
-```bash
-python make_code_txt.py
+cp .env.example .env          # then paste your key from https://aistudio.google.com/
+python seed_demo_data.py      # 45 days of simulated records (overwrites data/)
+python agent.py               # chat; type q to quit
+python eval.py                # results → outputs/eval_<model>.csv
 ```
 
-## 安全設計
+Choose the model with `GEMINI_MODEL` in `.env` (default `gemini-3.6-flash`); available models and free-tier limits change, so check the Rate Limit page in Google AI Studio.
+The free tier allows only about 20 requests per day, and the evaluation needs about 35, so `eval.py` saves after every test and continues from where it stopped when run again.
+To log real records, delete `data/records.csv` first so they are not mixed with simulated data.
 
-- **寫入前需要主人確認**：新增紀錄或提醒前，會先詢問 `(y/n)`。用 `python agent.py --auto` 可以跳過確認。
-- **不做診斷**：遇到疾病、用藥相關問題，agent 會說明無法判斷，並建議詢問獸醫。
-- **提醒規則是固定的門檻**，數值在 `config.json`，只是示範值，請依獸醫的建議調整。
-- **每次對話都記錄**在 `outputs/trace.jsonl`（使用者訊息、呼叫了哪些工具、回答）。
+**Never commit `.env`** (it is in `.gitignore`).
